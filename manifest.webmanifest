@@ -1,0 +1,1 @@
+{"name":"Registro Ore Lavoro","short_name":"Registro Ore","description":"Registrazione presenze locale per sedi di lavoro variabili","start_url":"./index.html","scope":"./","display":"standalone","background_color":"#f4f7fa","theme_color":"#153a58","icons":[{"src":"icon-192.png","sizes":"192x192","type":"image/png"},{"src":"icon-512.png","sizes":"512x512","type":"image/png"}]}
