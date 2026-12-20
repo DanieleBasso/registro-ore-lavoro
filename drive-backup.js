@@ -1,10 +1,13 @@
-/* Registro Ore Lavoro V1.5 — Backup Drive, no backend or persistent access token. */
+/* Registro Ore Lavoro V1.6 — Riconnessione Google al caricamento, token solo in memoria. */
 'use strict';
 const DRIVE_SCOPE='https://www.googleapis.com/auth/drive.file';
 const DRIVE_API='https://www.googleapis.com/drive/v3';
 const DRIVE_UPLOAD='https://www.googleapis.com/upload/drive/v3';
 const BACKUP_STATE_KEY='oreDriveReceiptV15';
 const DEVICE_KEY='oreDriveDeviceV15';
+// Conserva le chiavi V1.5: identità dispositivo e ricevute devono sopravvivere all'aggiornamento.
+const RECONNECT_KEY='oreDriveReconnectV16';
+let driveAutoAttempted=false,driveAutoTimer=null,driveAutoWaitUntil=0,driveAutoConnecting=false,driveAutoNotice='';
 let driveToken=null,driveExpiry=0,driveVerified=false,driveBusy=false,driveLoginBusy=false;
 let driveStarted=false,driveGeneration=0,driveTimer=null,driveAgain=false,driveRetryAt=0,driveFailures=0,driveForced=false;
 let driveError='',driveHash=null,driveCheckedGeneration=-1;
@@ -16,6 +19,31 @@ function validFolderId(v){return /^[a-zA-Z0-9_-]+$/.test(v)}
 function sameDestination(r,c=driveCfg()){return !!r&&r.email===c.email&&r.clientId===c.clientId&&r.folderId===c.folderId&&r.device===deviceId()}
 function driveReady(){return !!driveToken&&driveVerified&&Date.now()<driveExpiry-60000}
 function currentReceipt(){const r=receipt();return sameDestination(r)?r:null}
+function autoAllowed(){
+  try{
+    const pref=JSON.parse(localStorage.getItem(RECONNECT_KEY)||'null');
+    if(pref)return pref.enabled===true&&sameDestination(pref);
+    // Migrazione senza scritture nell'archivio: una ricevuta V1.5 confermata
+    // dimostra il precedente collegamento alla stessa destinazione.
+    return !!currentReceipt();
+  }catch{return false}
+}
+function setAutoAllowed(enabled){
+  localStorage.setItem(RECONNECT_KEY,JSON.stringify({enabled,...driveCfg(),device:deviceId()}))
+}
+function stopAutoAttempt(){driveAutoAttempted=true;clearTimeout(driveAutoTimer);driveAutoTimer=null}
+function tryAutoConnect(){
+  if(!driveStarted||driveAutoAttempted||driveReady()||driveBusy||driveLoginBusy||document.hidden||!navigator.onLine||!configured()||!autoAllowed())return;
+  // La libreria GIS viene caricata asincronamente: attendila senza bloccare l'app.
+  if(!window.google?.accounts?.oauth2){
+    if(!driveAutoWaitUntil)driveAutoWaitUntil=Date.now()+15000;
+    if(Date.now()>=driveAutoWaitUntil){stopAutoAttempt();driveAutoNotice='Servizio Google non disponibile. Ricollega Drive.';driveUpdateUI();return}
+    if(!driveAutoTimer)driveAutoTimer=setTimeout(()=>{driveAutoTimer=null;tryAutoConnect()},400);
+    return;
+  }
+  stopAutoAttempt();
+  void driveConnect({automatic:true});
+}
 function savedNow(){const r=currentReceipt();return driveCheckedGeneration===driveGeneration&&r&&r.hash===driveHash&&r.day===today()}
 function driveUI(state,title,detail,action){
   const box=$('backupSummary');if(!box)return;
@@ -28,13 +56,14 @@ function driveUI(state,title,detail,action){
 }
 function driveUpdateUI(){
   if(!driveStarted)return;
-  if(driveLoginBusy)return driveUI('sending','Collegamento Google…','Attendi la conferma di Google.','Attendi');
+  if(driveLoginBusy)return driveUI('sending',driveAutoConnecting?'Riconnessione automatica…':'Collegamento Google…','Le timbrature restano disponibili. Attendi la risposta di Google.','Attendi');
   if(driveBusy)return driveUI('sending','Backup in corso','Attendi la conferma da Drive prima di chiudere.','Attendi');
   if(!configured())return driveUI('pending','Backup Drive non configurato','Le registrazioni sono soltanto sul dispositivo.','Configura');
   if(driveError)return driveUI('error','Backup non riuscito',driveError,driveReady()?'Riprova':'Ricollega');
-  if(savedNow())return driveUI('ok','Backup aggiornato',driveReady()?'Archivio attuale salvato su Drive.':navigator.onLine?'Ultima copia confermata. Ricollega Drive prima di nuove timbrature.':'Ultima copia confermata. Dispositivo offline.',driveReady()?'Apri backup':'Ricollega');
+  if(savedNow()&&driveReady())return driveUI('ok','Backup aggiornato','Archivio attuale salvato su Drive.','Apri backup');
+  if(savedNow()&&!navigator.onLine)return driveUI('ok','Backup aggiornato','Ultima copia confermata. Dispositivo offline.','Apri backup');
   if(!navigator.onLine)return driveUI('pending','Backup in attesa','Offline: le modifiche sono conservate sul dispositivo.','Apri backup');
-  if(!driveReady())return driveUI('pending','Backup in attesa','Collega Google Drive per salvare le modifiche.','Collega Drive');
+  if(!driveReady())return driveUI('pending',currentReceipt()?'Drive da ricollegare':'Backup in attesa',driveAutoNotice||'Collega Google Drive per salvare le modifiche. Le timbrature restano sul dispositivo.',currentReceipt()?'Ricollega':'Collega Drive');
   return driveUI('pending','Backup in attesa','Le modifiche locali verranno inviate automaticamente.','Apri backup');
 }
 function driveChanged(){
@@ -51,10 +80,10 @@ async function driveFetch(url,options={}){
     return response.status===204?{}:await response.json();
   }catch(e){if(e.name==='AbortError')throw Error('Tempo di attesa Drive superato. Il backup sarà ritentato.');throw e}finally{clearTimeout(timer)}
 }
-function requestToken(cfg){return new Promise((resolve,reject)=>{
+function requestToken(cfg,automatic=false){return new Promise((resolve,reject)=>{
   if(!window.google?.accounts?.oauth2)return reject(Error('Accesso Google non ancora disponibile. Attendi qualche secondo e riprova online.'));
-  let finished=false;const finish=(error,result)=>{if(finished)return;finished=true;clearTimeout(timer);error?reject(error):resolve(result)};const timer=setTimeout(()=>finish(Error('Accesso Google non completato. Riprova.')),120000);
-  try{const oauth=google.accounts.oauth2;const client=oauth.initTokenClient({client_id:cfg.clientId,scope:DRIVE_SCOPE,include_granted_scopes:false,login_hint:cfg.email,callback:r=>{if(r.error||!r.access_token)return finish(Error('Autorizzazione Google non concessa.'));if(!oauth.hasGrantedAllScopes(r,DRIVE_SCOPE))return finish(Error('Permessi Drive non concessi.'));finish(null,r)},error_callback:()=>finish(Error('Accesso Google annullato o popup non disponibile.'))});client.requestAccessToken({prompt:'select_account'})}catch(e){finish(e)}
+  let finished=false;const finish=(error,result)=>{if(finished)return;finished=true;clearTimeout(timer);error?reject(error):resolve(result)};const timer=setTimeout(()=>finish(Error('Accesso Google non completato. Riprova.')),automatic?8000:120000);
+  try{const oauth=google.accounts.oauth2;const client=oauth.initTokenClient({client_id:cfg.clientId,scope:DRIVE_SCOPE,include_granted_scopes:false,login_hint:cfg.email,callback:r=>{if(r.error||!r.access_token)return finish(Error('Autorizzazione Google non concessa.'));if(!oauth.hasGrantedAllScopes(r,DRIVE_SCOPE))return finish(Error('Permessi Drive non concessi.'));finish(null,r)},error_callback:()=>finish(Error('Accesso Google annullato o popup non disponibile.'))});client.requestAccessToken({prompt:automatic?'none':'select_account'})}catch(e){finish(e)}
 })}
 async function checkFolder(id){const f=await driveFetch(DRIVE_API+'/files/'+encodeURIComponent(id)+'?fields=id,name,mimeType,trashed,ownedByMe,shared,capabilities(canAddChildren)');if(f.trashed||f.mimeType!=='application/vnd.google-apps.folder'||f.ownedByMe!==true||f.shared!==false||f.capabilities?.canAddChildren!==true)throw Error('Usa una cartella Drive privata, di proprietà dell’account e scrivibile.');return f}
 async function ensureFolder(cfg){
@@ -63,17 +92,23 @@ async function ensureFolder(cfg){
   if(!validFolderId(created.id||''))throw Error('Creazione cartella non confermata da Drive.');
   localStorage.setItem('oreDriveFolderId',created.id);$('driveFolderId').value=created.id;return await checkFolder(created.id)
 }
-async function driveConnect(){
+async function driveConnect({automatic=false}={}){
   if(driveBusy||driveLoginBusy)return;
-  const cfg=driveCfg();if(!configured(cfg)){openBackup();driveUpdateUI();return}
+  const cfg=driveCfg();if(!configured(cfg)){if(!automatic)openBackup();driveUpdateUI();return}
   if(!navigator.onLine){driveUpdateUI();return}
-  driveLoginBusy=true;driveError='';driveUpdateUI();clearToken();
-  try{const r=await requestToken(cfg);driveToken=r.access_token;driveExpiry=Date.now()+Number(r.expires_in||3600)*1000;
+  // Mai ripetere un popup automatico nella stessa sessione, né dopo Stop.
+  stopAutoAttempt();
+  driveLoginBusy=true;driveAutoConnecting=automatic;driveAutoNotice='';driveError='';driveUpdateUI();clearToken();
+  try{const r=await requestToken(cfg,automatic);driveToken=r.access_token;driveExpiry=Date.now()+Number(r.expires_in||3600)*1000;
     const info=await driveFetch(DRIVE_API+'/about?fields=user(emailAddress)');
     if(info.user?.emailAddress?.toLowerCase()!==cfg.email)throw Error('Account Google diverso dalla destinazione configurata. Ricollega l’account corretto.');
-    await ensureFolder(cfg);driveVerified=true;driveRetryAt=0;driveFailures=0;
-  }catch(e){clearToken();driveError=e.message}finally{driveLoginBusy=false;driveUpdateUI()}
-  if(driveReady())await driveRun(true)
+    // In automatico si usa esclusivamente la cartella già autorizzata.
+    if(automatic){if(!validFolderId(cfg.folderId))throw Error('Cartella non configurata.');await checkFolder(cfg.folderId)}else await ensureFolder(cfg);
+    driveVerified=true;driveRetryAt=0;driveFailures=0;setAutoAllowed(true);
+  }catch(e){clearToken();if(automatic){driveAutoNotice='Riconnessione automatica non disponibile. Premi Ricollega: i dati locali sono conservati.'}else driveError=e.message}
+  finally{driveLoginBusy=false;driveAutoConnecting=false;driveUpdateUI()}
+  // Una riapertura senza modifiche non deve riscrivere il file confermato.
+  if(driveReady())await driveRun(!automatic)
 }
 function fileMeta(cfg,day){return {name:`backup-registro-ore-${day}-${deviceId().slice(0,8)}.json`,mimeType:'application/json',parents:[cfg.folderId],appProperties:{registroOreDevice:deviceId(),registroOreDay:day}}}
 async function uploadDaily(snap,cfg,day){
@@ -112,12 +147,14 @@ function driveInit(){
   deviceId();driveStarted=true;
   $('saveDriveCfg').onclick=()=>{const email=$('driveEmail').value.trim().toLowerCase(),clientId=$('driveClientId').value.trim(),folderId=$('driveFolderId').value.trim();
     if(!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)||!clientId.endsWith('.apps.googleusercontent.com')||(folderId&&!validFolderId(folderId)))return alert('Controlla indirizzo email, Client ID OAuth e ID cartella (solo identificativo, non link).');
-    clearToken();localStorage.setItem('oreDriveEmail',email);localStorage.setItem('oreDriveClientId',clientId);localStorage.setItem('oreDriveFolderId',folderId);driveError='';driveRetryAt=0;driveFailures=0;driveUpdateUI();scheduleDrive()};
-  $('connectDrive').onclick=driveConnect;$('driveNow').onclick=()=>driveReady()?driveRun(true):driveConnect();
-  $('disconnectDrive').onclick=()=>{clearToken();driveError='';driveUpdateUI()};
+    const previous=driveCfg();
+    if(previous.email===email&&previous.clientId===clientId&&previous.folderId===folderId){driveUpdateUI();scheduleDrive();return}
+    stopAutoAttempt();clearToken();driveAutoNotice='';localStorage.setItem('oreDriveEmail',email);localStorage.setItem('oreDriveClientId',clientId);localStorage.setItem('oreDriveFolderId',folderId);setAutoAllowed(false);driveError='';driveRetryAt=0;driveFailures=0;driveUpdateUI();scheduleDrive()};
+  $('connectDrive').onclick=()=>driveConnect();$('driveNow').onclick=()=>driveReady()?driveRun(true):driveConnect();
+  $('disconnectDrive').onclick=()=>{stopAutoAttempt();setAutoAllowed(false);clearToken();driveError='';driveAutoNotice='Sessione interrotta. Premi Collega per riattivare il backup.';driveUpdateUI()};
   $('backupQuick').onclick=()=>{if(configured()&&!driveReady()&&navigator.onLine)return driveConnect();if(driveError&&driveReady())return driveRun(true);openBackup()};
-  window.addEventListener('online',()=>{driveRetryAt=0;driveUpdateUI();scheduleDrive()});window.addEventListener('offline',driveUpdateUI);
-  window.addEventListener('focus',()=>scheduleDrive());document.addEventListener('visibilitychange',()=>{if(!document.hidden){driveUpdateUI();scheduleDrive()}});
-  setInterval(()=>{if(!document.hidden){driveUpdateUI();scheduleDrive()}},30000);
-  driveUpdateUI();scheduleDrive();
+  window.addEventListener('online',()=>{driveRetryAt=0;driveUpdateUI();tryAutoConnect();scheduleDrive()});window.addEventListener('offline',driveUpdateUI);
+  window.addEventListener('focus',()=>{tryAutoConnect();scheduleDrive()});document.addEventListener('visibilitychange',()=>{if(!document.hidden){driveUpdateUI();tryAutoConnect();scheduleDrive()}});
+  setInterval(()=>{if(!document.hidden){driveUpdateUI();tryAutoConnect();scheduleDrive()}},30000);
+  driveUpdateUI();tryAutoConnect();scheduleDrive();
 }
